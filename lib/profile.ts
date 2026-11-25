@@ -1,4 +1,5 @@
 import "server-only";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -10,28 +11,33 @@ import {
   prepareProfileUpdate,
   type UserProfile,
 } from "./profile-rules";
-import { getSupabase } from "./supabase";
+import { createAuthServerClient } from "./auth/server";
 
-// Pamięć o użytkowniku: tabela user_profiles (name, preferences jsonb).
-// Do lekcji 7 aplikacja ma jednego właściciela – profil to jeden wiersz
-// (najstarszy); zapis go aktualizuje, a nowy wiersz powstaje tylko, gdy tabela jest pusta.
+// Pamięć o użytkowniku: tabela user_profiles (name, preferences jsonb) – profil ZALOGOWANEJ osoby.
+// Klient Supabase z sesji użytkownika (klucz publishable + ciasteczka), NIE klucz secret:
+//   - RLS („tylko własne wiersze”) zwraca wyłącznie wiersz tej osoby,
+//   - user_id jest unikalny i wypełnia go baza (auth.uid()) – jeden wiersz na osobę,
+//     nigdy nie przyjmujemy go z przeglądarki ani od modelu.
 
 export class ProfileError extends Error {}
 
-function db() {
-  const supabase = getSupabase();
-  if (!supabase) throw new ProfileError("Brak konfiguracji bazy (SUPABASE_URL / SUPABASE_SECRET_KEY).");
+/** Klient zalogowanej osoby; czat podaje własny, utworzony na początku żądania. */
+async function db(client?: SupabaseClient | null) {
+  if (client) return client;
+  const supabase = await createAuthServerClient();
+  if (!supabase) {
+    throw new ProfileError("Brak konfiguracji logowania (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY).");
+  }
   return supabase;
 }
 
 type ProfileRow = { id: number; name: string | null; preferences: unknown };
 
-async function loadRow(): Promise<ProfileRow | null> {
-  const { data, error } = await db()
+/** Wiersz profilu zalogowanej osoby (RLS widzi tylko jej wiersz; user_id jest unikalny). */
+async function loadRow(client?: SupabaseClient | null): Promise<ProfileRow | null> {
+  const { data, error } = await (await db(client))
     .from("user_profiles")
     .select("id, name, preferences")
-    .order("id", { ascending: true })
-    .limit(1)
     .maybeSingle();
   if (error) {
     console.error("Supabase – odczyt profilu:", error.message);
@@ -40,7 +46,7 @@ async function loadRow(): Promise<ProfileRow | null> {
   return data ? { ...data, id: Number(data.id) } : null;
 }
 
-/** Profil właściciela albo null, gdy jeszcze nic nie zapamiętano. */
+/** Profil zalogowanej osoby albo null, gdy jeszcze nic nie zapamiętano. */
 export async function loadProfile(): Promise<UserProfile | null> {
   const row = await loadRow();
   if (!row) return null;
@@ -50,15 +56,24 @@ export async function loadProfile(): Promise<UserProfile | null> {
   };
 }
 
-/** Zapis do jedynego wiersza: aktualizacja, a nowy wiersz tylko gdy tabela jest pusta. */
+/**
+ * Zapis do wiersza zalogowanej osoby: aktualizacja, a gdy jeszcze go nie ma – nowy wiersz
+ * (user_id ustawia baza). Gdy w międzyczasie wiersz powstał (unikalny user_id → błąd 23505),
+ * aktualizujemy ten istniejący.
+ */
 async function writeRow(
   row: ProfileRow | null,
   values: { preferences?: Record<string, unknown>; name?: string | null },
+  client?: SupabaseClient | null,
 ): Promise<void> {
-  const supabase = db();
-  const { error } = row
+  const supabase = await db(client);
+  let { error } = row
     ? await supabase.from("user_profiles").update(values).eq("id", row.id)
     : await supabase.from("user_profiles").insert(values);
+  if (error?.code === "23505" && !row) {
+    const existing = await loadRow(client);
+    if (existing) ({ error } = await supabase.from("user_profiles").update(values).eq("id", existing.id));
+  }
   if (error) {
     console.error("Supabase – zapis profilu:", error.message);
     throw new ProfileError("Nie udało się zapisać profilu w bazie.");
@@ -69,23 +84,23 @@ function toProfile(row: ProfileRow | null): UserProfile {
   return { name: row?.name ?? null, preferences: mergePreferences(row?.preferences, {}) };
 }
 
-/** Dopisuje imię i fakty do jedynego wiersza profilu (stare fakty zostają). */
-export async function saveProfile(update: {
-  name?: string;
-  facts: Record<string, string>;
-}): Promise<{ liczbaFaktow: number }> {
-  const row = await loadRow();
+/** Dopisuje imię i fakty do profilu zalogowanej osoby (stare fakty zostają). */
+export async function saveProfile(
+  update: { name?: string; facts: Record<string, string> },
+  client?: SupabaseClient | null,
+): Promise<{ liczbaFaktow: number }> {
+  const row = await loadRow(client);
   const preferences = mergePreferences(row?.preferences, update.facts);
   if (Object.keys(preferences).length > MAX_FACTS) {
     throw new ProfileError(`Profil jest pełny (limit ${MAX_FACTS} faktów).`);
   }
   const values: { preferences: Record<string, unknown>; name?: string } = { preferences };
   if (update.name) values.name = update.name;
-  await writeRow(row, values);
+  await writeRow(row, values, client);
   return { liczbaFaktow: Object.keys(preferences).length };
 }
 
-// ── Zmiany ze strony /profile (zawsze ten sam wiersz) ──
+// ── Zmiany ze strony /profile (wiersz zalogowanej osoby) ──
 
 /** Nowe imię albo null = usunięcie imienia. */
 export async function setProfileName(name: string | null): Promise<UserProfile> {
@@ -93,6 +108,19 @@ export async function setProfileName(name: string | null): Promise<UserProfile> 
   if (!row && name === null) return toProfile(null);
   await writeRow(row, { name });
   return toProfile({ ...(row ?? { id: 0, preferences: {} }), name });
+}
+
+/**
+ * Imię z konta (np. Google) – tylko gdy profil jeszcze NIE MA imienia (nie nadpisujemy tego,
+ * co osoba sama podała). client – klient z właśnie utworzonej sesji (trasa /auth/callback).
+ * Zwraca true, gdy zapisano.
+ */
+export async function fillProfileNameIfEmpty(name: string | null, client?: SupabaseClient | null): Promise<boolean> {
+  if (!name || name.length > MAX_NAME_LENGTH) return false;
+  const row = await loadRow(client);
+  if (row?.name) return false;
+  await writeRow(row, { name }, client);
+  return true;
 }
 
 /** Zmiana wartości faktu (istniejącego albo preferencji pracy). */
@@ -129,7 +157,8 @@ export async function currentProfile(): Promise<UserProfile> {
 }
 
 /** Narzędzie agenta: zapis imienia i faktów o użytkowniku. */
-export function createProfileTool() {
+/** client – klient zalogowanej osoby utworzony na początku żądania czatu. */
+export function createProfileTool(client?: SupabaseClient | null) {
   return tool({
     description:
       "Zapamiętuje w profilu imię użytkownika i fakty, które użytkownik WPROST powiedział " +
@@ -164,12 +193,16 @@ export function createProfileTool() {
     }),
     execute: async ({ imie, fakty }) => {
       const { name, facts, rejected } = prepareProfileUpdate({ imie, fakty });
+      if (rejected.length) {
+        // Do terminala tylko nazwy pól i powody – bez wartości (mogą być dane osobowe).
+        console.warn("[profil] odrzucono:", rejected.map((r) => `${r.nazwa}: ${r.powod}`).join("; "));
+      }
       const nothingToSave = !name && Object.keys(facts).length === 0;
       if (nothingToSave) {
         return { zapisano: null, odrzucono: rejected, uwaga: "Nic nie zapisano." };
       }
       try {
-        const { liczbaFaktow } = await saveProfile({ name, facts });
+        const { liczbaFaktow } = await saveProfile({ name, facts }, client);
         return {
           zapisano: { ...(name ? { imie: name } : {}), fakty: facts },
           odrzucono: rejected,

@@ -106,7 +106,8 @@ test("diagnostyka: tylko tak/nie, nigdy wartości", async () => {
   const stan = stanZmiennych({ OPENROUTER_API_KEY: "sk-tajne", OPENROUTER_MODEL: " " });
   assert.equal(stan.OPENROUTER_API_KEY, "tak");
   assert.equal(stan.OPENROUTER_MODEL, "nie");
-  assert.equal(stan.CHAT_PASSWORD, "nie");
+  assert.equal(stan.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, "nie");
+  assert.ok(!("CHAT_PASSWORD" in stan), "wspólne hasło nie jest już wymagane");
   const d = createDiagnostykaTool({ model: "m", narzedzia: ["a", "diagnostyka"], limitKrokow: 5 });
   const r = await d.execute({}, opcje);
   assert.equal(r.limitKrokow, 5);

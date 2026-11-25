@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { danePodrozy, kartaPodrozy, RODZAJE_KART } from "@/lib/dashboard";
-import { brakSesji } from "@/lib/session-guard";
+import { apiUser } from "@/lib/auth/server";
 
 // Asystent podróży: karty (pogoda, waluta, święta, Wikipedia, czas) z tych samych
 // funkcji co narzędzia agenta. Bez modelu – same dane.
@@ -15,8 +15,8 @@ const zapytanieSchema = z.strictObject({
 
 export async function POST(req: Request) {
   // 1. Sesja – zanim przeczytamy treść i pobierzemy dane.
-  const odmowa = await brakSesji();
-  if (odmowa) return odmowa;
+  const auth = await apiUser();
+  if (auth instanceof Response) return auth;
 
   const parsed = zapytanieSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {

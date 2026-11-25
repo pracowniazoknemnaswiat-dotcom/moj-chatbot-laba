@@ -1,8 +1,11 @@
 import "server-only";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
-// Jedyne miejsce, które łączy się z Supabase. Tylko serwer:
-// "server-only" przerwie build, gdyby ktoś zaimportował ten plik
+// Klient z kluczem TAJNYM (omija RLS) – wyłącznie dla wspólnej bazy wiedzy
+// (documents, chunks, match_chunks: lib/documents.ts, lib/knowledge-search.ts).
+// Dane osób (rozmowy, wiadomości, profil) idą przez klienta zalogowanej osoby
+// (lib/auth/server.ts) – wtedy pilnuje ich RLS.
+// Tylko serwer: "server-only" przerwie build, gdyby ktoś zaimportował ten plik
 // w komponencie klienckim. Klucz tajny nie ma przedrostka NEXT_PUBLIC_,
 // więc Next nie wstawi go do kodu dla przeglądarki.
 

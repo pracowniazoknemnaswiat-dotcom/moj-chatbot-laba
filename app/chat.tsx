@@ -34,7 +34,10 @@ import {
   imageFileProblem,
   MAX_IMAGE_PROMPT_LENGTH,
 } from "@/lib/images";
+import { greetingText } from "@/lib/greeting";
 import Analysis from "./analysis";
+import AccountAvatar from "./account-avatar";
+import LogoutButton from "./logout-button";
 import Markdown from "./markdown";
 import styles from "./page.module.css";
 
@@ -46,6 +49,13 @@ type ChatProps = {
   initialMessages: StoredMessage[];
   /** Komunikat, gdy nie udało się wczytać rozmowy z bazy. */
   storageError: string | null;
+  /** E-mail zalogowanej osoby (ustalony na serwerze z zweryfikowanej sesji). */
+  userEmail: string | null;
+  /** Imię i avatar z danych konta (np. Google) – serwer, tylko do wyświetlenia. */
+  userName: string | null;
+  userAvatarUrl: string | null;
+  /** Imię do powitania w nowej rozmowie – z profilu zalogowanej osoby (serwer), albo null. */
+  greetingName: string | null;
 };
 
 export default function Chat(props: ChatProps) {
@@ -67,11 +77,13 @@ export default function Chat(props: ChatProps) {
         <Link className={styles.navLink} href="/dashboard">
           ✈️ Asystent podróży
         </Link>
-        <form action="/api/logout" method="post">
-          <button className={styles.logout} type="submit">
-            Wyjdź
-          </button>
-        </form>
+        {(props.userName || props.userEmail) && (
+          <span className={styles.account} title={props.userEmail ? `Zalogowano jako ${props.userEmail}` : "Zalogowano"}>
+            <AccountAvatar url={props.userAvatarUrl} name={props.userName ?? props.userEmail} />
+            <span className={styles.userEmail}>{props.userName ?? props.userEmail}</span>
+          </span>
+        )}
+        <LogoutButton className={styles.logout} />
       </div>
       <div className={styles.tabs} role="tablist">
         <button
@@ -169,7 +181,7 @@ function fromStored(messages: StoredMessage[]): ChatMessage[] {
   }));
 }
 
-function PlainChat({ initialConversationId, initialMessages, storageError }: ChatProps) {
+function PlainChat({ initialConversationId, initialMessages, storageError, greetingName }: ChatProps) {
   const [input, setInput] = useState("");
   // Numer bieżącej rozmowy w bazie; null = następna wiadomość założy nową.
   // Czytany przy wysłaniu wiadomości (send), nie podczas renderowania.
@@ -306,6 +318,13 @@ function PlainChat({ initialConversationId, initialMessages, storageError }: Cha
       </div>
       {storageError && <div className={styles.error}>{storageError}</div>}
       <div className={styles.chat} aria-label="Rozmowa">
+        {messages.length === 0 && (
+          // Tylko na ekranie – powitanie nie trafia do historii rozmowy.
+          <div className={styles.botMessage} role="status">
+            <strong>Bot: </strong>
+            <span>{greetingText(greetingName)}</span>
+          </div>
+        )}
         {messages.map((message, index) => {
           const previous = messages[index - 1];
           const aboutPhoto =

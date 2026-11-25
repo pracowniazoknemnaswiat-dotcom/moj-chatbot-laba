@@ -692,8 +692,8 @@ export const WYMAGANE_ZMIENNE = [
   "OPENROUTER_API_KEY",
   "OPENROUTER_MODEL",
   "OPENROUTER_EMBEDDING_MODEL",
-  "CHAT_PASSWORD",
-  "SESSION_SECRET",
+  "NEXT_PUBLIC_SUPABASE_URL",
+  "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
 ] as const;
 
 export function stanZmiennych(env: Record<string, string | undefined> = process.env) {

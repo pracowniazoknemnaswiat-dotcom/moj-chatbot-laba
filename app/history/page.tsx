@@ -1,16 +1,14 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { getAuthConfig, isSessionValid, SESSION_COOKIE } from "@/lib/auth";
+import { requirePageUser } from "@/lib/auth/server";
 import { NEW_CONVERSATION_HREF } from "@/lib/conversation-link";
 import { listConversations, StorageError } from "@/lib/conversations";
 import ConversationList, { type ConversationItem } from "./conversation-list";
 import styles from "./history.module.css";
 
-// Historia rozmów – tylko po zalogowaniu. Bez sesji: przekierowanie do
-// strony głównej (formularz hasła), zanim dotkniemy bazy.
+// Historia rozmów – tylko po zalogowaniu. Bez sesji: przekierowanie na
+// /login, zanim dotkniemy bazy.
 export default function Page() {
   return (
     <Suspense fallback={null}>
@@ -27,9 +25,7 @@ const DATE_FORMAT = new Intl.DateTimeFormat("pl-PL", {
 
 async function History() {
   await connection();
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  const config = getAuthConfig();
-  if (!config || !isSessionValid(token, config)) redirect("/");
+  await requirePageUser();
 
   let items: ConversationItem[] = [];
   let storageError: string | null = null;

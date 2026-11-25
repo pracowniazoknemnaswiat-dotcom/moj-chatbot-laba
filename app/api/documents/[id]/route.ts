@@ -1,5 +1,5 @@
 import { DocumentError, deleteDocument } from "@/lib/documents";
-import { brakSesji } from "@/lib/session-guard";
+import { apiUser } from "@/lib/auth/server";
 
 // Usunięcie dokumentu z bazy wiedzy razem z fragmentami (przycisk „Usuń” na /upload).
 
@@ -7,8 +7,8 @@ const json = (data: unknown, status = 200) => Response.json(data, { status });
 
 export async function DELETE(_req: Request, ctx: RouteContext<"/api/documents/[id]">) {
   // 1. Sesja – zanim dotkniemy bazy.
-  const odmowa = await brakSesji();
-  if (odmowa) return odmowa;
+  const auth = await apiUser();
+  if (auth instanceof Response) return auth;
 
   const raw = (await ctx.params).id;
   const id = /^[1-9]\d{0,15}$/.test(raw) ? Number(raw) : null;

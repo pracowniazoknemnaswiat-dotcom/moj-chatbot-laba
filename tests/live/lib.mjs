@@ -1,20 +1,41 @@
 // Wspólne funkcje testów na żywo (prawdziwy model, płatne wywołania).
 // Wymagają uruchomionej aplikacji (npm run build && npm start) i .env.local.
-// Hasło jest czytane z .env.local i nigdzie nie jest wypisywane.
+// Logowanie: konto testowe Supabase (TEST_USER_EMAIL, TEST_USER_PASSWORD w .env.local),
+// założone wcześniej na /login. Hasło i ciasteczka nigdzie nie są wypisywane.
 import { readFileSync } from "node:fs";
+import { createServerClient } from "@supabase/ssr";
 
-export async function login(base) {
+function envValue(env, name) {
+  return env.match(new RegExp(`^${name}=(.*)$`, "m"))?.[1]?.trim();
+}
+
+/** Loguje konto testowe i zwraca nagłówek Cookie z sesją Supabase. */
+export async function login() {
   const env = readFileSync(new URL("../../.env.local", import.meta.url), "utf8");
-  const password = env.match(/^CHAT_PASSWORD=(.*)$/m)?.[1]?.trim();
-  if (!password) throw new Error("Brak CHAT_PASSWORD w .env.local");
-  const res = await fetch(`${base}/api/login`, {
-    method: "POST",
-    body: new URLSearchParams({ password }),
-    redirect: "manual",
+  const [url, key, email, password] = [
+    "NEXT_PUBLIC_SUPABASE_URL",
+    "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+    "TEST_USER_EMAIL",
+    "TEST_USER_PASSWORD",
+  ].map((n) => envValue(env, n));
+  if (!url || !key || !email || !password) {
+    throw new Error("Brak NEXT_PUBLIC_SUPABASE_URL/…_PUBLISHABLE_KEY albo TEST_USER_EMAIL/TEST_USER_PASSWORD w .env.local");
+  }
+  const jar = new Map();
+  const supabase = createServerClient(url, key, {
+    cookies: {
+      getAll: () => [...jar].map(([name, value]) => ({ name, value })),
+      setAll: (cookies) => {
+        for (const { name, value } of cookies) {
+          if (value) jar.set(name, value);
+          else jar.delete(name);
+        }
+      },
+    },
   });
-  const cookie = res.headers.get("set-cookie")?.split(";")[0];
-  if (!cookie || cookie === "chat_session=") throw new Error("Logowanie nieudane");
-  return cookie;
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) throw new Error(`Logowanie konta testowego nieudane (${error.code ?? "błąd"})`);
+  return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
 // Nowa, osobna rozmowa w zwykłym czacie: jedna wiadomość, bez historii.

@@ -1,6 +1,5 @@
-import { cookies } from "next/headers";
 import { z } from "zod";
-import { getAuthConfig, isSessionValid, SESSION_COOKIE } from "@/lib/auth";
+import { apiUser } from "@/lib/auth/server";
 import {
   clearProfile,
   currentProfile,
@@ -37,16 +36,10 @@ const patchSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("removeFact"), key: keySchema }),
 ]);
 
+/** Zweryfikowany użytkownik (Supabase) – inaczej 401 / 503. */
 async function sessionError(): Promise<Response | null> {
-  const authConfig = getAuthConfig();
-  if (!authConfig) {
-    return json({ error: "Dostęp zablokowany: brak konfiguracji hasła na serwerze." }, 503);
-  }
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!isSessionValid(token, authConfig)) {
-    return json({ error: "Brak ważnej sesji. Odśwież stronę i wpisz hasło ponownie." }, 401);
-  }
-  return null;
+  const auth = await apiUser();
+  return auth instanceof Response ? auth : null;
 }
 
 async function run(action: () => Promise<UserProfile>): Promise<Response> {

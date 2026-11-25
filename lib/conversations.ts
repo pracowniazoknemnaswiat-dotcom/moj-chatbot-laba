@@ -1,17 +1,27 @@
 import "server-only";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import type { StoredMessage } from "./conversation-text";
-import { getSupabase } from "./supabase";
+import { createAuthServerClient } from "./auth/server";
 
-// Zapis i odczyt rozmów w tabelach conversations i messages.
-// Wywoływać tylko po sprawdzeniu sesji (endpoint czatu, strona główna).
+// Zapis i odczyt rozmów w tabelach conversations i messages – dane ZALOGOWANEJ osoby.
+// Klient Supabase z sesji użytkownika (klucz publishable + ciasteczka), NIE klucz secret:
+//   - kolumnę user_id wypełnia baza (domyślnie auth.uid()) – nie przyjmujemy jej z zewnątrz,
+//   - RLS („tylko własne wiersze”) sprawia, że każde zapytanie widzi tylko rozmowy tej osoby;
+//     cudza rozmowa wygląda jak nieistniejąca.
+// Wywoływać tylko po sprawdzeniu sesji (endpoint czatu, strony).
 
 export class StorageError extends Error {}
 
-function db() {
-  const supabase = getSupabase();
+/**
+ * Klient zalogowanej osoby. Endpoint czatu podaje własny (utworzony na początku żądania),
+ * żeby zapis działał także po rozłączeniu przeglądarki, gdy ciasteczek żądania już nie ma.
+ */
+async function db(client?: SupabaseClient | null) {
+  if (client) return client;
+  const supabase = await createAuthServerClient();
   if (!supabase) {
     throw new StorageError(
-      "Brak konfiguracji bazy: uzupełnij SUPABASE_URL i SUPABASE_SECRET_KEY w pliku .env.local i uruchom ponownie serwer.",
+      "Brak konfiguracji logowania: uzupełnij NEXT_PUBLIC_SUPABASE_URL i NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY w pliku .env.local i uruchom ponownie serwer.",
     );
   }
   return supabase;
@@ -24,7 +34,7 @@ function fail(action: string, error: { message: string }): never {
 
 /** Nowa rozmowa; zwraca jej id. */
 export async function createConversation(title: string): Promise<number> {
-  const { data, error } = await db()
+  const { data, error } = await (await db())
     .from("conversations")
     .insert({ title })
     .select("id")
@@ -34,7 +44,7 @@ export async function createConversation(title: string): Promise<number> {
 }
 
 export async function conversationExists(id: number): Promise<boolean> {
-  const { data, error } = await db()
+  const { data, error } = await (await db())
     .from("conversations")
     .select("id")
     .eq("id", id)
@@ -43,8 +53,12 @@ export async function conversationExists(id: number): Promise<boolean> {
   return data !== null;
 }
 
-export async function updateConversationTitle(id: number, title: string): Promise<void> {
-  const { error } = await db().from("conversations").update({ title }).eq("id", id);
+export async function updateConversationTitle(
+  id: number,
+  title: string,
+  client?: SupabaseClient | null,
+): Promise<void> {
+  const { error } = await (await db(client)).from("conversations").update({ title }).eq("id", id);
   if (error) fail("zmiana tytułu rozmowy", error);
 }
 
@@ -55,7 +69,7 @@ export async function updateConversationTitle(id: number, title: string): Promis
  */
 export async function deleteConversation(id: number): Promise<boolean> {
   if (!(await conversationExists(id))) return false;
-  const supabase = db();
+  const supabase = await db();
   const { error: messagesError } = await supabase
     .from("messages")
     .delete()
@@ -70,9 +84,10 @@ export async function deleteConversation(id: number): Promise<boolean> {
 export async function saveMessages(
   conversationId: number,
   messages: { role: "user" | "assistant"; content: string }[],
+  client?: SupabaseClient | null,
 ): Promise<void> {
   if (messages.length === 0) return;
-  const { error } = await db()
+  const { error } = await (await db(client))
     .from("messages")
     .insert(messages.map((m) => ({ conversation_id: conversationId, ...m })));
   if (error) fail("zapis wiadomości", error);
@@ -82,7 +97,7 @@ export type LoadedConversation = { id: number; messages: StoredMessage[] };
 
 /** Wiadomości rozmowy w kolejności zapisu (rosnące id). */
 async function loadMessages(conversationId: number): Promise<StoredMessage[]> {
-  const { data: rows, error } = await db()
+  const { data: rows, error } = await (await db())
     .from("messages")
     .select("id, role, content")
     .eq("conversation_id", conversationId)
@@ -99,7 +114,7 @@ async function loadMessages(conversationId: number): Promise<StoredMessage[]> {
 
 /** Ostatnia rozmowa z wiadomościami albo null, gdy w bazie nie ma żadnej. */
 export async function loadLatestConversation(): Promise<LoadedConversation | null> {
-  const { data: conversation, error } = await db()
+  const { data: conversation, error } = await (await db())
     .from("conversations")
     .select("id")
     .order("id", { ascending: false })
@@ -128,7 +143,7 @@ export type ConversationSummary = {
 /** Lista rozmów do strony /history: najnowsze na górze. */
 export async function listConversations(limit = 100): Promise<ConversationSummary[]> {
   // messages(count) – liczba wiadomości z tabeli messages (klucz obcy conversation_id).
-  const { data, error } = await db()
+  const { data, error } = await (await db())
     .from("conversations")
     .select("id, title, created_at, messages(count)")
     .order("id", { ascending: false })

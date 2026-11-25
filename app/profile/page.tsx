@@ -1,15 +1,13 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { getAuthConfig, isSessionValid, SESSION_COOKIE } from "@/lib/auth";
+import { requirePageUser } from "@/lib/auth/server";
 import { loadProfile, ProfileError } from "@/lib/profile";
 import ProfileEditor, { type ProfileData } from "./profile-editor";
 import styles from "./profile.module.css";
 
 // Profil użytkownika (pamięć agenta) – tylko po zalogowaniu. Bez sesji
-// przekierowanie do hasła, zanim dotkniemy bazy. Zmiany: /api/profile.
+// przekierowanie na /login, zanim dotkniemy bazy. Zmiany: /api/profile.
 export default function Page() {
   return (
     <Suspense fallback={null}>
@@ -20,9 +18,7 @@ export default function Page() {
 
 async function Profile() {
   await connection();
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  const config = getAuthConfig();
-  if (!config || !isSessionValid(token, config)) redirect("/");
+  await requirePageUser();
 
   let profile: ProfileData = { name: null, preferences: {} };
   let error: string | null = null;

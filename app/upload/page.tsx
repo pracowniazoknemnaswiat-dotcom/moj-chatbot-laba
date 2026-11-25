@@ -1,15 +1,13 @@
-import { cookies } from "next/headers";
 import Link from "next/link";
-import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { getAuthConfig, isSessionValid, SESSION_COOKIE } from "@/lib/auth";
+import { requirePageUser } from "@/lib/auth/server";
 import { DocumentError, listDocuments } from "@/lib/documents";
 import type { DocumentSummary } from "@/lib/knowledge-shared";
 import KnowledgeBase from "./knowledge-base";
 import styles from "./upload.module.css";
 
-// Baza wiedzy – tylko po zalogowaniu. Bez sesji przekierowanie do hasła,
+// Baza wiedzy – tylko po zalogowaniu. Bez sesji przekierowanie na /login,
 // zanim dotkniemy bazy. Import, lista i usuwanie: /api/documents.
 export default function Page() {
   return (
@@ -21,9 +19,7 @@ export default function Page() {
 
 async function Upload() {
   await connection();
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  const config = getAuthConfig();
-  if (!config || !isSessionValid(token, config)) redirect("/");
+  await requirePageUser();
 
   let documents: DocumentSummary[] = [];
   let error: string | null = null;

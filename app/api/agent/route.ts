@@ -8,11 +8,10 @@ import {
   toUIMessageStream,
   type UIMessage,
 } from "ai";
-import { cookies } from "next/headers";
 import { after } from "next/server";
 import { z } from "zod";
-import { getAuthConfig, isSessionValid, SESSION_COOKIE } from "@/lib/auth";
-import { conversationTitle, messageText } from "@/lib/conversation-text";
+import { apiUser, createAuthServerClient } from "@/lib/auth/server";
+import { conversationTitle, IMAGE_PLACEHOLDER, messageText } from "@/lib/conversation-text";
 import { generateConversationTitle } from "@/lib/conversation-title";
 import {
   conversationExists,
@@ -212,14 +211,8 @@ const json = (data: unknown, status = 200) => Response.json(data, { status });
 
 export async function POST(req: Request) {
   // 1. Sesja – zanim przeczytamy treść i zanim wywołamy model.
-  const authConfig = getAuthConfig();
-  if (!authConfig) {
-    return json({ error: "Dostęp zablokowany: brak konfiguracji hasła na serwerze." }, 503);
-  }
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!isSessionValid(token, authConfig)) {
-    return json({ error: "Brak ważnej sesji. Odśwież stronę i wpisz hasło ponownie." }, 401);
-  }
+  const auth = await apiUser();
+  if (auth instanceof Response) return auth;
 
   const modelConfig = chatModelConfig();
   if (!modelConfig) {
@@ -237,17 +230,20 @@ export async function POST(req: Request) {
   const mode =
     body && typeof body === "object" ? (body as { mode?: unknown }).mode : undefined;
 
-  if (mode === "chat") return chat(body, apiKey, modelId, req.signal);
+  if (mode === "chat") return chat(body, apiKey, modelId);
   if (mode === "analyze") return analyze(body, apiKey, modelId);
   return json({ error: 'Nieznany tryb. Dozwolone: "chat" albo "analyze".' }, 400);
 }
 
-async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKlienta: AbortSignal) {
+async function chat(body: unknown, apiKey: string, modelId: string) {
   const parsed = chatRequestSchema.safeParse(body);
   if (!parsed.success) {
     return json({ error: "Nieprawidłowe zapytanie czatu." }, 400);
   }
   const { messages, trigger } = parsed.data;
+  // Klient bazy zalogowanej osoby (RLS) – utworzony teraz, gdy ciasteczka żądania są dostępne.
+  // Używają go zapisy po zakończeniu odpowiedzi, także po rozłączeniu przeglądarki.
+  const userDb = await createAuthServerClient();
 
   // Zdjęcia: tylko JPG/PNG/WEBP do 4 MB, przysłane jako data URL
   // (bez linków do cudzych serwerów).
@@ -324,7 +320,7 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
       );
       if (!title) return;
       try {
-        await updateConversationTitle(conversationId, title);
+        await updateConversationTitle(conversationId, title, userDb);
       } catch (error) {
         console.error("Nie zapisano tytułu rozmowy:", error);
       }
@@ -348,7 +344,7 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
     czas,
     notatki,
     ferie,
-    zapiszProfil: createProfileTool(),
+    zapiszProfil: createProfileTool(userDb),
     // Baza wiedzy Pracowni (Supabase pgvector, lib/knowledge-search.ts).
     searchKnowledge,
   };
@@ -387,7 +383,10 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
       ignoreIncompleteToolCalls: true,
     }),
     tools,
-    abortSignal: AbortSignal.any([przerwanieKlienta, czasMinal.signal]),
+    // Tylko twardy limit czasu. Rozłączenie przeglądarki (przeładowanie, zamknięta karta,
+    // chwilowy brak sieci) NIE przerywa modelu – inaczej odpowiedź urywa się w pół słowa
+    // i taka trafia do bazy. Dokończenie zapewnia result.consumeStream() niżej.
+    abortSignal: czasMinal.signal,
     // Zabezpieczenie na wypadek narzędzia, które samo nie pilnuje czasu
     // (nasze narzędzia API kończą się po 10 s z komunikatem „źródło nie odpowiada”).
     // Generowanie obrazu trwa zwykle 10–30 s – obejmuje je tylko limit całego zadania.
@@ -401,6 +400,11 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
     prepareStep: ({ stepNumber }) => ustawieniaKroku(stepNumber, instrukcje, licznik),
   });
 
+  // Odpowiedź dochodzi do końca i trafia do onEnd (zapis w bazie) także wtedy,
+  // gdy przeglądarka się rozłączy (dokumentacja AI SDK: „Handling client disconnects”).
+  // Bez await – strumień do przeglądarki płynie równolegle.
+  result.consumeStream();
+
   // Ze strumienia: model, który faktycznie odpowiedział (z API), liczba kroków
   // i wywołania narzędzi po stronie dostawcy (web_search – nasze liczy zLimitami).
   let modelFromApi: string | undefined;
@@ -413,6 +417,13 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
           if (part.response.modelId) modelFromApi = part.response.modelId;
         }
         if (part.type === "tool-call" && part.providerExecuted) licznik.wywolania += 1;
+        // Do terminala: błędy narzędzi i przerwanie odpowiedzi (bez treści rozmowy).
+        if (part.type === "tool-error") {
+          console.error(`[czat] narzędzie ${part.toolName} zgłosiło błąd:`, part.error instanceof Error ? part.error.message : part.error);
+        }
+        if (part.type === "abort") {
+          console.warn(`[czat] odpowiedź przerwana przed końcem (powód: ${licznik.powod ?? "przerwanie strumienia"})`);
+        }
         if (part.type === "finish" || part.type === "abort") clearTimeout(zegar);
         controller.enqueue(part);
       },
@@ -432,6 +443,46 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
       licznik.powod ?? (liczbaKrokow >= LIMIT_KROKOW ? ("kroki" as const) : null),
   });
 
+  // Zapis wymiany w bazie – dokładnie raz (onEnd albo zapis awaryjny):
+  // najpierw wiadomość użytkownika, potem odpowiedź agenta, jednym poleceniem.
+  // Przy ponownym generowaniu odpowiedzi wiadomość użytkownika jest już w bazie.
+  let zapisanoWymiane = false;
+  const zapiszWymiane = async (answer: string) => {
+    if (zapisanoWymiane) return;
+    zapisanoWymiane = true;
+    const rows: { role: "user" | "assistant"; content: string }[] = [];
+    if (userMessage && trigger !== "regenerate-message") {
+      rows.push({ role: "user", content: messageText(userMessage) });
+    }
+    if (answer) rows.push({ role: "assistant", content: answer });
+    try {
+      await saveMessages(conversationId, rows, userDb);
+      zapisane(userMessage && answer ? { pytanie: messageText(userMessage), odpowiedz: answer } : null);
+    } catch (error) {
+      // Odpowiedź jest już u użytkownika – brak zapisu tylko odnotowujemy.
+      console.error("Nie zapisano wiadomości w bazie:", error);
+      zapisane(null);
+    }
+  };
+
+  // Zapis awaryjny: przeglądarka się rozłączyła (przeładowanie, zamknięta karta), ale model
+  // dokończył odpowiedź (consumeStream). Startuje od razu, równolegle z odpowiedzią: czeka
+  // na koniec pracy modelu i jeśli onEnd nie zapisał w ciągu 3 s – zapisuje całą odpowiedź
+  // złożoną z kroków modelu. after() tylko przedłuża życie żądania do końca tego zapisu.
+  const zapisAwaryjny = (async () => {
+    try {
+      const steps = await result.steps;
+      await new Promise((r) => setTimeout(r, 3_000));
+      if (zapisanoWymiane) return;
+      console.warn("[czat] przeglądarka rozłączyła się przed końcem odpowiedzi – zapis awaryjny pełnej odpowiedzi");
+      await zapiszWymiane(odpowiedzZKrokow(steps));
+    } catch (error) {
+      // Przerwanie limitem czasu – częściowy wynik zapisuje onEnd (jeśli przeglądarka czeka).
+      console.warn("[czat] zapis awaryjny niemożliwy:", error instanceof Error ? error.message : error);
+    }
+  })();
+  after(() => zapisAwaryjny);
+
   return createUIMessageStreamResponse({
     stream: toUIMessageStream({
       stream,
@@ -445,28 +496,13 @@ async function chat(body: unknown, apiKey: string, modelId: string, przerwanieKl
         }
         return undefined;
       },
-      // Zapis raz, po zakończeniu całej odpowiedzi (nie po każdym kawałku strumienia):
-      // najpierw wiadomość użytkownika, potem odpowiedź agenta, jednym poleceniem.
-      // Przy ponownym generowaniu odpowiedzi wiadomość użytkownika jest już w bazie.
-      onEnd: async ({ responseMessage }) => {
-        const rows: { role: "user" | "assistant"; content: string }[] = [];
-        if (userMessage && trigger !== "regenerate-message") {
-          rows.push({ role: "user", content: messageText(userMessage) });
-        }
-        const answer = messageText(responseMessage);
-        if (answer) rows.push({ role: "assistant", content: answer });
-        try {
-          await saveMessages(conversationId, rows);
-          zapisane(
-            userMessage && answer
-              ? { pytanie: messageText(userMessage), odpowiedz: answer }
-              : null,
-          );
-        } catch (error) {
-          // Odpowiedź jest już u użytkownika – brak zapisu tylko odnotowujemy.
-          console.error("Nie zapisano wiadomości w bazie:", error);
-          zapisane(null);
-        }
+      // Zapis raz, po zakończeniu całej odpowiedzi (nie po każdym kawałku strumienia)
+      // – tym, co zobaczyła przeglądarka. Gdy przeglądarka się rozłączyła, onEnd się nie
+      // wywoła; wtedy zapisuje zapis awaryjny w after() niżej.
+      onEnd: async ({ responseMessage, isCancelled }) => {
+        // Rozłączona przeglądarka: tu jest tylko początek odpowiedzi – pełną zapisze zapis awaryjny.
+        if (isCancelled) return;
+        await zapiszWymiane(messageText(responseMessage));
       },
       onError: (error) => {
         console.error("Błąd modelu czatu:", error);
@@ -512,4 +548,14 @@ async function analyze(body: unknown, apiKey: string, modelId: string) {
   // + sprawdzenie schematu i strażnik (lib/triage.ts). Sesja sprawdzona w POST.
   const knowledge = await searchForAnalysis(message.trim());
   return json(await analyzeMessage(model, message.trim(), knowledge));
+}
+
+/** Tekst odpowiedzi z kroków modelu – tak jak messageText (tekst kroków, obraz jako „[obraz]”). */
+function odpowiedzZKrokow(steps: { text: string; toolResults: { toolName: string }[] }[]): string {
+  const pieces: string[] = [];
+  for (const step of steps) {
+    if (step.toolResults.some((r) => r.toolName === "generujObraz")) pieces.push(IMAGE_PLACEHOLDER);
+    if (step.text.trim()) pieces.push(step.text.trim());
+  }
+  return pieces.join("\n\n");
 }

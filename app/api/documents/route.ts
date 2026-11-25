@@ -2,7 +2,7 @@ import { z } from "zod";
 import { MAX_DOCUMENT_LENGTH, MAX_TITLE_LENGTH, splitIntoChunks } from "@/lib/chunking";
 import { DocumentError, findDocumentsByTitle, importDocument, listDocuments } from "@/lib/documents";
 import type { ImportEvent, ImportStage } from "@/lib/knowledge-shared";
-import { brakSesji } from "@/lib/session-guard";
+import { apiUser } from "@/lib/auth/server";
 
 // Baza wiedzy (strona /upload).
 //   GET  – lista dokumentów: tytuł (źródło), data dodania (wersja), liczba fragmentów,
@@ -23,8 +23,8 @@ const bodySchema = z.strictObject({
 
 export async function GET() {
   // 1. Sesja – zanim dotkniemy bazy.
-  const odmowa = await brakSesji();
-  if (odmowa) return odmowa;
+  const auth = await apiUser();
+  if (auth instanceof Response) return auth;
   try {
     return json({ documents: await listDocuments() });
   } catch (e) {
@@ -35,8 +35,8 @@ export async function GET() {
 
 export async function POST(req: Request) {
   // 1. Sesja – zanim przeczytamy treść i dotkniemy bazy albo modelu.
-  const odmowa = await brakSesji();
-  if (odmowa) return odmowa;
+  const auth = await apiUser();
+  if (auth instanceof Response) return auth;
 
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return json({ error: "Nieprawidłowe zapytanie." }, 400);
