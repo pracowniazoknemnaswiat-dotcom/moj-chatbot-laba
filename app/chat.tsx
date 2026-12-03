@@ -74,6 +74,9 @@ export default function Chat(props: ChatProps) {
         <Link className={styles.navLink} href="/upload">
           📚 Baza wiedzy
         </Link>
+        <Link className={styles.navLink} href="/email-triage">
+          📬 Triage
+        </Link>
         <Link className={styles.navLink} href="/dashboard">
           ✈️ Asystent podróży
         </Link>

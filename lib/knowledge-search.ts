@@ -48,7 +48,19 @@ export type KnowledgeResult =
   | { fragmenty: KnowledgeFragment[]; uwaga: string }
   | { blad: string };
 
-export async function searchKnowledgeBase(pytanie: string, przerwanie?: AbortSignal): Promise<KnowledgeResult> {
+/** Ile wierszy pobrać, gdy szukamy tylko w dokumentach Pracowni (część odpadnie w filtrze tytułu). */
+const PRACOWNIA_MATCH_COUNT = 15;
+
+/**
+ * Wyszukiwanie w bazie wiedzy (narzędzie searchKnowledge w czacie i triage maili).
+ * onlyPracownia – tylko dokumenty z tytułem kończącym się na „Pracowni”; wtedy pobieramy
+ * więcej wierszy i dopiero po filtrze bierzemy najlepsze KNOWLEDGE_MATCH_COUNT.
+ */
+export async function searchKnowledgeBase(
+  pytanie: string,
+  przerwanie?: AbortSignal,
+  options: { onlyPracownia?: boolean } = {},
+): Promise<KnowledgeResult> {
   const supabase = getSupabase();
   if (!supabase) return { blad: "Baza wiedzy nie jest podłączona (brak ustawień Supabase na serwerze)." };
 
@@ -61,14 +73,18 @@ export async function searchKnowledgeBase(pytanie: string, przerwanie?: AbortSig
   }
 
   const { data, error } = await supabase
-    .rpc("match_chunks", { query_embedding: wektor, match_count: KNOWLEDGE_MATCH_COUNT })
+    .rpc("match_chunks", {
+      query_embedding: wektor,
+      match_count: options.onlyPracownia ? PRACOWNIA_MATCH_COUNT : KNOWLEDGE_MATCH_COUNT,
+    })
     .abortSignal(sygnalNarzedzia(przerwanie));
   if (error) {
     console.error("match_chunks nie powiodło się:", error.message);
     return { blad: "Nie udało się przeszukać bazy wiedzy – baza nie odpowiada." };
   }
 
-  const wszystkie = toFragments((data ?? []) as MatchRow[]);
+  const wiersze = ((data ?? []) as MatchRow[]).filter((r) => !options.onlyPracownia || isPracowniaDocument(r.title));
+  const wszystkie = toFragments(wiersze.slice(0, KNOWLEDGE_MATCH_COUNT));
   const fragmenty = wszystkie.filter((f) => f.podobienstwo >= KNOWLEDGE_MIN_SIMILARITY);
   const pominiete = wszystkie.length - fragmenty.length;
   const prog = `${Math.round(KNOWLEDGE_MIN_SIMILARITY * 100)}%`;

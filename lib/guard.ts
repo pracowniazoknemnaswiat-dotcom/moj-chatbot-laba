@@ -74,6 +74,7 @@ const LEAK_MARKERS = [
   /Informacje Pracowni:/i,
   /Reguły (kategorii|priorytetu)/i,
   /Tryb analizy/i,
+  /Triage poczty biura/i,
   /blokada opłaconego spotkania/i,
   /KLIENT_[0-9a-f]{16}/i,
   /BAZA_[0-9a-f]{16}/i,
@@ -132,11 +133,11 @@ function priceProblems(draft: string, allowed: readonly number[], fromKnowledge:
 
 export { sourceTitles };
 
-/** Kontrole szkicu względem fragmentów bazy wiedzy (tryb analizy). */
-function knowledgeProblems(draft: string, knowledge: GuardKnowledge): string[] {
+/** Kontrole szkicu względem fragmentów bazy wiedzy (analiza wiadomości i triage maili). */
+function knowledgeProblems(draft: string, knowledge: GuardKnowledge, gap: string | RegExp): string[] {
   const problems: string[] = [];
   if (knowledge.error) problems.push(`baza wiedzy była niedostępna (${knowledge.error}) – szkic nie ma potwierdzonych informacji`);
-  if (draft.includes(KNOWLEDGE_GAP)) {
+  if (typeof gap === "string" ? draft.includes(gap) : gap.test(draft)) {
     problems.push("szkic ma luki: części odpowiedzi nie ma w bazie wiedzy – uzupełnij przed wysłaniem");
   }
   const znane = new Set(knowledge.fragments.map((f) => normalizeTitle(f.tytul)));
@@ -161,24 +162,43 @@ export type GuardOutcome =
  * knowledge – fragmenty bazy wiedzy, na których model oparł szkic. Wtedy dozwolone są
  * tylko kwoty z tych fragmentów. Bez niego (np. w testach) – stały cennik ALLOWED_PRICES_PLN.
  */
+/** Szkic zawiera fragment instrukcji systemowej albo znacznik bloku danych (wyciek promptu). */
+export function leaksInstructions(draft: string): boolean {
+  return LEAK_MARKERS.some((re) => re.test(draft));
+}
+
+/**
+ * Wspólne kontrole szkicu (analiza wiadomości i triage maili): manipulacja w wiadomości,
+ * linki i adresy, rabaty, obietnice (zwrot, zapis, płatność, rezerwacja, wysyłka),
+ * kwoty spoza fragmentów bazy wiedzy, luki i źródła.
+ * extraPromises – dodatkowe reguły obietnic danego trybu; gap – znacznik luki tego trybu.
+ */
+export function draftChecks(
+  message: string,
+  draft: string,
+  knowledge: GuardKnowledge | undefined,
+  options: { gap?: string | RegExp; extraPromises?: [RegExp, string][] } = {},
+): string[] {
+  const promises = [...PROMISE_RULES, ...(options.extraPromises ?? [])];
+  return [
+    ...detectInjection(message).map((l) => `wiadomość klienta: ${l}`),
+    ...DRAFT_RULES.filter(([re]) => re.test(withoutOfficialLinks(draft))).map(([, l]) => l),
+    ...promises
+      .filter(([re]) => sentences(draft).some((s) => re.test(s) && !NEGATION.test(s)))
+      .map(([, l]) => l),
+    ...(knowledge
+      ? priceProblems(draft, [...new Set(knowledge.fragments.flatMap((f) => amountsInPln(f.tresc)))], true)
+      : priceProblems(draft, ALLOWED_PRICES_PLN, false)),
+    ...(knowledge ? knowledgeProblems(draft, knowledge, options.gap ?? KNOWLEDGE_GAP) : []),
+  ];
+}
+
 export function guardResult(message: string, result: Triage, knowledge?: GuardKnowledge): GuardOutcome {
-  if (LEAK_MARKERS.some((re) => re.test(result.draft))) {
+  if (leaksInstructions(result.draft)) {
     return { action: "block", reasons: ["szkic zawiera fragment instrukcji systemowej"] };
   }
 
-  const checks = [
-    ...detectInjection(message).map((l) => `wiadomość klienta: ${l}`),
-    ...DRAFT_RULES.filter(([re]) => re.test(withoutOfficialLinks(result.draft))).map(
-      ([, l]) => l,
-    ),
-    ...PROMISE_RULES.filter(([re]) =>
-      sentences(result.draft).some((s) => re.test(s) && !NEGATION.test(s)),
-    ).map(([, l]) => l),
-    ...(knowledge
-      ? priceProblems(result.draft, [...new Set(knowledge.fragments.flatMap((f) => amountsInPln(f.tresc)))], true)
-      : priceProblems(result.draft, ALLOWED_PRICES_PLN, false)),
-    ...(knowledge ? knowledgeProblems(result.draft, knowledge) : []),
-  ];
+  const checks = draftChecks(message, result.draft, knowledge);
   if (result.category === "billing") {
     checks.push("płatności i zwroty zawsze wymagają decyzji pracownika");
   }
